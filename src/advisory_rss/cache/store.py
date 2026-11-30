@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from advisory_rss.cache.models import CacheMeta, NormalizedAdvisory
+from advisory_rss.cache.models import CacheMeta, CertTrReportEvent, NormalizedAdvisory
 from advisory_rss.cert_tr.threading import is_internal_msg_id
 
 logger = logging.getLogger(__name__)
@@ -92,6 +92,21 @@ CREATE TABLE IF NOT EXISTS cert_tr_unconfirmed(
     ghsa_id TEXT PRIMARY KEY,
     unconfirmed_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS cert_tr_report_events(
+    event_key TEXT PRIMARY KEY,
+    report_key TEXT NOT NULL,
+    message_id TEXT,
+    phase TEXT NOT NULL,
+    subject TEXT,
+    summary TEXT,
+    product TEXT,
+    cwe TEXT,
+    cve_id TEXT,
+    event_at TEXT,
+    deadline_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_cert_tr_report_events_report
+    ON cert_tr_report_events(report_key, event_at);
 """
 
 
@@ -314,6 +329,7 @@ class CacheStore:
                 self._conn.execute("BEGIN IMMEDIATE")
                 self._conn.execute("DELETE FROM advisories")
                 self._conn.execute("DELETE FROM etags")
+                self._conn.execute("DELETE FROM cert_tr_report_events")
                 self._conn.execute("COMMIT")
                 logger.info("cache cleared")
             except sqlite3.Error:
@@ -484,6 +500,111 @@ class CacheStore:
 
     def load_confirmed_ids(self) -> set[str]:
         return set(self.load_confirmations().keys())
+
+    # --- CERT-TR submission events ---
+    def upsert_report_events(self, events: list[CertTrReportEvent]) -> int:
+        """Insert report events; returns the number of newly inserted rows."""
+        if not events:
+            return 0
+        inserted = 0
+        with _lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                for event in events:
+                    exists = self._conn.execute(
+                        "SELECT 1 FROM cert_tr_report_events WHERE event_key=?",
+                        (event.event_key,),
+                    ).fetchone()
+                    self._conn.execute(
+                        """
+                        INSERT INTO cert_tr_report_events(
+                            event_key, report_key, message_id, phase, subject,
+                            summary, product, cwe, cve_id, event_at, deadline_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(event_key) DO UPDATE SET
+                            report_key=excluded.report_key,
+                            message_id=excluded.message_id,
+                            phase=excluded.phase,
+                            subject=excluded.subject,
+                            summary=excluded.summary,
+                            product=excluded.product,
+                            cwe=excluded.cwe,
+                            cve_id=excluded.cve_id,
+                            event_at=excluded.event_at,
+                            deadline_at=excluded.deadline_at
+                        """,
+                        (
+                            event.event_key,
+                            event.report_key,
+                            event.message_id,
+                            event.phase,
+                            event.subject,
+                            event.summary,
+                            event.product,
+                            event.cwe,
+                            event.cve_id,
+                            event.event_at,
+                            event.deadline_at,
+                        ),
+                    )
+                    if exists is None:
+                        inserted += 1
+                self._conn.execute("COMMIT")
+                logger.info(
+                    "upsert_report_events committed events=%d new=%d", len(events), inserted
+                )
+            except sqlite3.Error:
+                logger.exception("Report event upsert failed")
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                return 0
+        return inserted
+
+    def load_report_events(self, report_key: str | None = None) -> list[CertTrReportEvent]:
+        """Load report events in chronological order (all reports when key is None)."""
+        query = (
+            "SELECT event_key, report_key, message_id, phase, subject, summary, "
+            "product, cwe, cve_id, event_at, deadline_at FROM cert_tr_report_events"
+        )
+        params: tuple[str, ...] = ()
+        if report_key is not None:
+            query += " WHERE report_key=?"
+            params = (report_key,)
+        query += " ORDER BY event_at ASC, rowid ASC"
+        with _lock:
+            try:
+                rows = self._conn.execute(query, params).fetchall()
+            except sqlite3.Error:
+                logger.exception("Report event load failed")
+                return []
+        return [
+            CertTrReportEvent(
+                event_key=row[0],
+                report_key=row[1],
+                message_id=row[2] or "",
+                phase=row[3],
+                subject=row[4] or "",
+                summary=row[5] or "",
+                product=row[6],
+                cwe=row[7],
+                cve_id=row[8],
+                event_at=row[9] or "",
+                deadline_at=row[10],
+            )
+            for row in rows
+        ]
+
+    def count_reports(self) -> int:
+        with _lock:
+            try:
+                cur = self._conn.execute(
+                    "SELECT COUNT(DISTINCT report_key) FROM cert_tr_report_events"
+                )
+                return int(cur.fetchone()[0])
+            except sqlite3.Error:
+                return 0
 
     # Helpers for status
     def mark_success(self, user: str | None = None) -> None:

@@ -105,6 +105,59 @@ class NormalizedAdvisory:
         return adv
 
 
+# CERT-TR submission lifecycle. Every CERT-TR mail becomes an event; the phase
+# of the newest event is the current state of that submission.
+CERT_TR_PHASE_RECEIVED = "received"
+CERT_TR_PHASE_UNDER_REVIEW = "under_review"
+CERT_TR_PHASE_EVIDENCE_REQUESTED = "evidence_requested"
+CERT_TR_PHASE_DUPLICATE_CNA = "duplicate_cna"
+CERT_TR_PHASE_REJECTED = "rejected"
+CERT_TR_PHASE_CVE_ASSIGNED = "cve_assigned"
+CERT_TR_PHASE_PUBLISHED = "published"
+
+CERT_TR_PHASES = (
+    CERT_TR_PHASE_RECEIVED,
+    CERT_TR_PHASE_UNDER_REVIEW,
+    CERT_TR_PHASE_EVIDENCE_REQUESTED,
+    CERT_TR_PHASE_DUPLICATE_CNA,
+    CERT_TR_PHASE_REJECTED,
+    CERT_TR_PHASE_CVE_ASSIGNED,
+    CERT_TR_PHASE_PUBLISHED,
+)
+
+CERT_TR_PHASE_LABELS = {
+    CERT_TR_PHASE_RECEIVED: "Submission received",
+    CERT_TR_PHASE_UNDER_REVIEW: "Under review",
+    CERT_TR_PHASE_EVIDENCE_REQUESTED: "Evidence requested",
+    CERT_TR_PHASE_DUPLICATE_CNA: "Duplicate CNA",
+    CERT_TR_PHASE_REJECTED: "Rejected",
+    CERT_TR_PHASE_CVE_ASSIGNED: "CVE assigned",
+    CERT_TR_PHASE_PUBLISHED: "Published",
+}
+
+
+@dataclass
+class CertTrReportEvent:
+    """One CERT-TR mail in the lifecycle of a submission."""
+
+    event_key: str  # Message-ID, or a stable hash when the header is missing
+    report_key: str  # Groups events that belong to the same submission
+    phase: str
+    event_at: str = ""  # ISO-8601 UTC
+    subject: str = ""
+    summary: str = ""
+    product: str | None = None
+    cwe: str | None = None
+    cve_id: str | None = None
+    deadline_at: str | None = None  # Set when evidence was requested
+    message_id: str = ""
+    sender: str = ""  # Not persisted; used for sender filtering
+
+
+def phase_label(phase: str) -> str:
+    return CERT_TR_PHASE_LABELS.get(phase, phase.replace("_", " ").title())
+
+
 @dataclass
 class CacheMeta:
     last_successful_sync: str | None = None  # ISO
