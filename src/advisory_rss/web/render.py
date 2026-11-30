@@ -2,16 +2,23 @@ from __future__ import annotations
 
 import hashlib
 import html
+import re
 from datetime import UTC, datetime
 from urllib.parse import quote
 
 from advisory_rss.cache.models import (
+    CERT_TR_PHASE_CVE_ASSIGNED,
+    CERT_TR_PHASE_EVIDENCE_REQUESTED,
+    CERT_TR_PHASE_PUBLISHED,
+    CERT_TR_PHASE_REJECTED,
     CERT_TR_STATE_ASSIGNED,
     CERT_TR_STATE_PUBLISHED,
     NormalizedAdvisory,
     effective_state,
     is_cert_tr,
+    phase_label,
 )
+from advisory_rss.cert_tr.reports import CertTrReport, strip_subject_prefix
 from advisory_rss.cert_tr.threading import conversation_label
 
 STYLESHEET = """
@@ -282,6 +289,8 @@ h1, h2, h3, h4 { letter-spacing: -.02em; }
 .badge.ok { background: var(--ok-bg); color: var(--ok); }
 .badge.pending { background: var(--warn-bg); color: var(--warn); }
 .badge.neutral { background: var(--bg-elevated); color: var(--ink-soft); border-color: var(--line); }
+.badge.rejected { background: var(--accent-soft); color: var(--accent); }
+.badge.review { background: var(--bg-elevated); color: var(--ink-soft); border-color: var(--line-strong); }
 .advisory-link {
   color: var(--ink);
   font-size: 15px;
@@ -339,6 +348,26 @@ td time .time { color: var(--muted); }
   color: var(--muted);
   text-align: center;
 }
+
+/* CERT-TR submissions */
+.badge-stack-inline { display: flex; gap: 6px; margin-top: 10px; }
+.deadline { color: var(--warn); font: 12px/1.5 var(--mono); }
+.timeline { list-style: none; margin: 0; padding: 0; }
+.timeline li { position: relative; padding: 0 0 20px 18px; border-left: 2px solid var(--line); }
+.timeline li:last-child { padding-bottom: 0; border-left-color: transparent; }
+.timeline .dot {
+  position: absolute;
+  left: -5px;
+  top: 4px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--line-strong);
+}
+.timeline .when { color: var(--muted); font: 11px/1.4 var(--mono); }
+.timeline .phase-line { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.timeline .subject { font-weight: 600; font-size: 14px; }
+.timeline .snippet { margin: 6px 0 0; color: var(--ink-soft); font-size: 13px; line-height: 1.5; }
 
 /* Detail */
 .crumb { margin: 26px 0 20px; font: 11px/1 var(--mono); text-transform: uppercase; letter-spacing: .08em; }
@@ -565,6 +594,24 @@ def esc(value: object) -> str:
     return html.escape("" if value is None else str(value), quote=True)
 
 
+# Control, zero-width and bidi-override characters have no business in mail text
+# shown by the UI; stripping them keeps the page readable and unspoofable.
+_UNSAFE_TEXT_RE = re.compile(
+    "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]"
+)
+
+
+def safe_text(value: object) -> str:
+    """Render mail text as literal text: control chars removed, HTML escaped.
+
+    Mail content is never interpreted as markup; this helper makes that explicit
+    for every value that comes from a message.
+    """
+    raw = "" if value is None else str(value)
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
+    return esc(_UNSAFE_TEXT_RE.sub("", raw))
+
+
 def _fmt_dt(dt: datetime | None) -> str:
     if dt is None:
         return "-"
@@ -655,6 +702,7 @@ def _header() -> str:
 </a>
 <nav class="utility" aria-label="Site">
 <a href="/">Advisories</a>
+<a href="/reports">Submissions</a>
 <a href="/rss.xml">RSS</a>
 <a href="/health">Health</a>
 </nav>
@@ -669,7 +717,7 @@ def _page(title: str, body: str) -> str:
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>{esc(title)}</title>
+<title>{safe_text(title)}</title>
 <link rel="stylesheet" href="{style_href}">
 </head>
 <body>
@@ -888,12 +936,13 @@ advisory is published. Once you confirm publication, the record links to NVD.</p
     )
 
     body_text = _clean_body(adv.description or raw.get("plain_snippet") or "")
+    body_html = safe_text(body_text)
     html_body = raw.get("html_raw_snippet") or ""
     html_block = ""
     if html_body:
         html_block = f"""<details class="raw">
 <summary>Original HTML body · {len(html_body)} characters</summary>
-<pre class="mail">{esc(html_body)}</pre>
+<pre class="mail">{safe_text(html_body)}</pre>
 </details>"""
 
     meta_rows = "".join(
@@ -950,7 +999,7 @@ advisory is published. Once you confirm publication, the record links to NVD.</p
 <div class="panel-body">
 <dl class="meta">{header_rows}</dl>
 <h3 class="subhead">Body</h3>
-<pre class="mail">{esc(body_text)}</pre>
+<pre class="mail">{body_html}</pre>
 {html_block}
 </div>
 </section>
@@ -964,6 +1013,204 @@ advisory is published. Once you confirm publication, the record links to NVD.</p
 </aside>
 </div>"""
     return _page(adv.summary or adv.ghsa_id, body)
+
+
+_PHASE_BADGE_CLASS = {
+    CERT_TR_PHASE_PUBLISHED: "ok",
+    CERT_TR_PHASE_CVE_ASSIGNED: "pending",
+    CERT_TR_PHASE_EVIDENCE_REQUESTED: "pending",
+    CERT_TR_PHASE_REJECTED: "rejected",
+    "duplicate_cna": "neutral",
+    "received": "neutral",
+    "under_review": "review",
+}
+
+
+def _phase_badge(phase: str) -> str:
+    cls = _PHASE_BADGE_CLASS.get(phase, "neutral")
+    return f'<span class="badge {cls}">{esc(phase_label(phase))}</span>'
+
+
+def _deadline_html(report: CertTrReport) -> str:
+    deadline = _parse_iso(report.deadline_at or "")
+    if deadline is None:
+        return '<span class="muted">-</span>'
+    return (
+        f'<span class="deadline">Due {esc(_fmt_day(deadline))} · '
+        f"{esc(_fmt_time(deadline))}</span>"
+    )
+
+
+def render_reports_index(
+    *,
+    reports: list[CertTrReport],
+    phase_filter: str,
+    counts: dict[str, int],
+) -> str:
+    """Render the CERT-TR submission list (separate from the advisory feed)."""
+    rows: list[str] = []
+    for report in reports:
+        href = "/reports/" + quote(report.report_key, safe="")
+        product = report.product or "-"
+        cwe = report.cwe or "-"
+        cve = report.cve_id or "-"
+        last = _parse_iso(report.last_seen)
+        rows.append(
+            "<tr>"
+            f'<td data-label="Status">{_phase_badge(report.phase)}</td>'
+            f'<td class="cell-title" data-label="Submission">'
+            f'<a href="{esc(href)}" class="advisory-link">{safe_text(report.title)}</a>'
+            f'<div class="idline"><code>{esc(report.report_key)}</code>'
+            f'<span class="conv">{report.message_count} mail</span></div></td>'
+            f'<td data-label="Product"><span class="product">{esc(product)}</span></td>'
+            f'<td data-label="Weakness"><span class="mono">{esc(cwe)}</span></td>'
+            f'<td data-label="CVE"><span class="mono">{esc(cve)}</span></td>'
+            f'<td data-label="Due">{_deadline_html(report)}</td>'
+            f'<td data-label="Updated">{_updated_html_report(last)}</td>'
+            "</tr>"
+        )
+
+    if rows:
+        table = (
+            '<table class="ledger">'
+            '<caption class="sr-only">CERT-TR submission list</caption>'
+            "<thead><tr>"
+            "<th>Status</th><th>Submission</th><th>Product</th><th>Weakness</th>"
+            "<th>CVE</th><th>Due</th><th>Last mail</th>"
+            "</tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
+        )
+    else:
+        table = (
+            '<p class="empty">No submissions match this filter. '
+            '<a href="/reports">Back to all submissions</a>.</p>'
+        )
+
+    def seg(phase: str, label: str) -> str:
+        active = phase_filter == phase
+        cls = ' class="active" aria-current="page"' if active else ""
+        count = counts.get(phase, 0)
+        return f'<a href="/reports?phase={phase}"{cls}>{esc(label)} <span class="count">{count}</span></a>'
+
+    filters = f"""<section class="toolbar" aria-label="Filters">
+<div class="filter-set">
+<span class="filter-label">Phase</span>
+<span class="segmented">
+{seg("all", "All")}
+{seg("evidence_requested", "Evidence requested")}
+{seg("rejected", "Rejected")}
+{seg("cve_assigned", "CVE assigned")}
+{seg("published", "Published")}
+</span>
+</div>
+</section>"""
+
+    body = f"""<section class="page-head">
+<p class="eyebrow">CERT-TR</p>
+<h1>Submissions</h1>
+<p class="lede">Every CERT-TR mail about your reports, separate from the advisory
+feed: receipts, evidence requests, rejections, CVE allocations and publication.</p>
+</section>
+<section class="statline" aria-label="Summary">
+<div class="stat"><span class="stat-label">Submissions</span>
+<span class="stat-value">{counts.get("all", 0)}</span></div>
+<div class="stat"><span class="stat-label">Evidence requested</span>
+<span class="stat-value warn">{counts.get("evidence_requested", 0)}</span></div>
+<div class="stat"><span class="stat-label">CVE assigned</span>
+<span class="stat-value">{counts.get("cve_assigned", 0)}</span></div>
+<div class="stat"><span class="stat-label">Published</span>
+<span class="stat-value">{counts.get("published", 0)}</span></div>
+</section>
+{filters}
+{table}"""
+    return _page("CERT-TR submissions", body)
+
+
+def _updated_html_report(moment: datetime | None) -> str:
+    if moment is None:
+        return '<span class="muted">-</span>'
+    return (
+        f'<time datetime="{esc(moment.isoformat())}">{esc(_fmt_day(moment))} · '
+        f'<span class="time">{esc(_fmt_time(moment))}</span></time>'
+    )
+
+
+def render_report_detail(
+    *,
+    report: CertTrReport,
+    advisory: NormalizedAdvisory | None,
+    confirmed_ids: set[str],
+) -> str:
+    """Render one submission with its mail timeline."""
+    events_html: list[str] = []
+    for event in report.events:
+        moment = _parse_iso(event.event_at)
+        deadline = _parse_iso(event.deadline_at or "")
+        deadline_html = ""
+        if deadline is not None:
+            deadline_html = (
+                f'<div class="deadline">Deadline {esc(_fmt_day(deadline))} · '
+                f"{esc(_fmt_time(deadline))}</div>"
+            )
+        events_html.append(
+            "<li>"
+            '<span class="dot" aria-hidden="true"></span>'
+            f'<div class="when">{esc(_fmt_dt(moment))}</div>'
+            f'<div class="phase-line">{_phase_badge(event.phase)}</div>'
+            f'<div class="subject">{safe_text(strip_subject_prefix(event.subject) or "(no subject)")}</div>'
+            f"{deadline_html}"
+            f'<p class="snippet">{safe_text(event.summary)}</p>'
+            "</li>"
+        )
+
+    advisory_html = ""
+    if advisory is not None:
+        if advisory.ghsa_id in confirmed_ids:
+            advisory_html = (
+                f'<a href="{esc(nvd_url(advisory))}" target="_blank" '
+                'rel="noopener noreferrer">Open NVD record</a>'
+            )
+        else:
+            advisory_html = (
+                f'<a href="{esc(detail_url(advisory.ghsa_id))}">Open advisory</a>'
+            )
+
+    meta_rows = [
+        ("Phase", _phase_badge(report.phase)),
+        ("Product", esc(report.product or "-")),
+        ("Weakness", f'<span class="mono">{esc(report.cwe or "-")}</span>'),
+        ("CVE", f'<span class="mono">{esc(report.cve_id or "-")}</span>'),
+        ("Mails", str(report.message_count)),
+        ("Deadline", _deadline_html(report)),
+        ("First mail", esc(_fmt_dt(_parse_iso(report.first_seen)))),
+        ("Last mail", esc(_fmt_dt(_parse_iso(report.last_seen)))),
+    ]
+    if advisory_html:
+        meta_rows.append(("Advisory", advisory_html))
+    meta_html = "".join(f"<dt>{key}</dt><dd>{value}</dd>" for key, value in meta_rows)
+
+    body = f"""<div class="crumb"><a href="/reports">Submissions</a> / {esc(report.report_key)}</div>
+<section class="detail-head">
+<h1>{safe_text(report.title)}</h1>
+<div class="badge-stack-inline">{_phase_badge(report.phase)}</div>
+</section>
+<div class="detail-grid">
+<div class="detail-main">
+<section class="panel">
+<div class="panel-head"><h2>Timeline</h2>
+<span class="panel-note">{report.message_count} mail</span></div>
+<div class="panel-body">
+<ol class="timeline">{''.join(events_html)}</ol>
+</div>
+</section>
+</div>
+<aside class="detail-side">
+<section class="panel">
+<div class="panel-head"><h2>Submission</h2></div>
+<div class="panel-body"><dl class="meta side-meta">{meta_html}</dl></div>
+</section>
+</aside>
+</div>"""
+    return _page(f"Submission · {report.title}", body)
 
 
 def _parse_iso(value: str) -> datetime | None:
@@ -986,4 +1233,7 @@ __all__ = [
     "nvd_url",
     "render_detail",
     "render_index",
+    "render_report_detail",
+    "render_reports_index",
+    "safe_text",
 ]

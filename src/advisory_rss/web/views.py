@@ -11,10 +11,19 @@ from urllib.parse import parse_qs, urlparse
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
-from advisory_rss.cache.models import NormalizedAdvisory, is_cert_tr
+from advisory_rss.cache.models import CERT_TR_PHASES, NormalizedAdvisory, is_cert_tr
 from advisory_rss.cache.store import CacheStore
+from advisory_rss.cert_tr.reports import summarize_report_events
 from advisory_rss.config.settings import Settings
-from advisory_rss.web.render import STYLESHEET, detail_url, nvd_url, render_detail, render_index
+from advisory_rss.web.render import (
+    STYLESHEET,
+    detail_url,
+    nvd_url,
+    render_detail,
+    render_index,
+    render_report_detail,
+    render_reports_index,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -193,7 +202,63 @@ def build_detail_response(
     return HTMLResponse(content=body, headers=dict(UI_HEADERS))
 
 
+def build_reports_response(request: Request, cache: CacheStore) -> HTMLResponse:
+    """Render the CERT-TR submission list (separate from the advisory feed)."""
+    phase_filter = (request.query_params.get("phase") or "all").lower().strip()
+    if phase_filter not in CERT_TR_PHASES:
+        phase_filter = "all"
+
+    reports = summarize_report_events(cache.load_report_events())
+    counts = {"all": len(reports)}
+    for phase in CERT_TR_PHASES:
+        counts[phase] = sum(1 for report in reports if report.phase == phase)
+    if phase_filter != "all":
+        reports = [report for report in reports if report.phase == phase_filter]
+
+    body = render_reports_index(
+        reports=reports,
+        phase_filter=phase_filter,
+        counts=counts,
+    )
+    return HTMLResponse(content=body, headers=dict(UI_HEADERS))
+
+
+def build_report_detail_response(
+    request: Request,
+    cache: CacheStore,
+    report_key: str,
+) -> HTMLResponse:
+    """Render one submission with its mail timeline."""
+    reports = summarize_report_events(cache.load_report_events())
+    report = next((item for item in reports if item.report_key == report_key), None)
+    if report is None:
+        raise HTTPException(status_code=404, detail="Submission not found")
+
+    advisory = None
+    if report.cve_id:
+        cve = report.cve_id.upper()
+        advisory = next(
+            (a for a in cache.load_all() if (a.cve_id or "").upper() == cve),
+            None,
+        )
+    body = render_report_detail(
+        report=report,
+        advisory=advisory,
+        confirmed_ids=cache.load_confirmed_ids(),
+    )
+    return HTMLResponse(content=body, headers=dict(UI_HEADERS))
+
+
 def register_ui_routes(app: FastAPI, settings: Settings, cache: CacheStore) -> None:
+
+    @app.get("/reports", include_in_schema=False)
+    async def ui_reports(request: Request) -> Response:
+        return build_reports_response(request, cache)
+
+    @app.get("/reports/{report_key:path}", include_in_schema=False)
+    async def ui_report_detail(report_key: str, request: Request) -> Response:
+        return build_report_detail_response(request, cache, report_key)
+
 
     @app.get("/ui/style.css", include_in_schema=False)
     async def ui_style() -> Response:

@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 import pytest
 from fastapi.testclient import TestClient
 
-from advisory_rss.cache.models import NormalizedAdvisory
+from advisory_rss.cache.models import CertTrReportEvent, NormalizedAdvisory
 from advisory_rss.cache.store import CacheStore
 from advisory_rss.config.settings import Settings
 from advisory_rss.server.app import create_app
@@ -68,6 +68,31 @@ def client(tmp_path):
     )
     cache = CacheStore(db)
     cache.upsert_advisories([_cert_tr_adv()])
+    cache.upsert_report_events(
+        [
+            CertTrReportEvent(
+                event_key="<evidence@siberguvenlik.gov.tr>",
+                report_key="case:eta-register|cwe-798",
+                phase="evidence_requested",
+                event_at="2026-11-25T07:49:20+00:00",
+                subject="Zafiyet Bildiriminiz Hakkında",
+                summary="Ek teknik kanıtların 3 iş günü içerisinde iletilmesi gerekmektedir.",
+                product="eta-register",
+                cwe="CWE-798",
+                deadline_at="2026-11-30T07:49:20+00:00",
+            ),
+            CertTrReportEvent(
+                event_key="<rejected@siberguvenlik.gov.tr>",
+                report_key="case:pardus-update|cwe-494",
+                phase="rejected",
+                event_at="2026-10-19T07:27:00+00:00",
+                subject="Zafiyet bildiriminiz hakkında",
+                summary="Kanıtlar bulunmadığı için işlem yapılmayacaktır.",
+                product="pardus-update",
+                cwe="CWE-494",
+            ),
+        ]
+    )
     app = create_app(settings, cache)
     return TestClient(app)
 
@@ -76,6 +101,103 @@ def _token(html: str) -> str:
     m = re.search(r'name="token" value="([0-9a-f]+)"', html)
     assert m, "no CSRF token in page"
     return m.group(1)
+
+
+def test_index_links_to_submissions(client):
+    r = client.get("/")
+    assert r.status_code == 200
+    assert 'href="/reports"' in r.text
+
+
+def test_reports_list_shows_phases_and_deadline(client):
+    r = client.get("/reports")
+    assert r.status_code == 200
+    assert "eta-register" in r.text
+    assert "Evidence requested" in r.text
+    assert "Rejected" in r.text
+    assert "Due 30.11.2026" in r.text
+
+
+def test_reports_filter_by_phase(client):
+    r = client.get("/reports?phase=rejected")
+    assert r.status_code == 200
+    assert "pardus-update" in r.text
+    assert "eta-register" not in r.text
+
+
+def test_report_detail_shows_timeline(client):
+    r = client.get("/reports/case:eta-register%7Ccwe-798")
+    assert r.status_code == 200
+    assert "Timeline" in r.text
+    assert "CWE-798" in r.text
+    assert "3 iş günü" in r.text
+
+
+def test_report_detail_404_for_unknown_key(client):
+    assert client.get("/reports/ticket:missing").status_code == 404
+
+
+def test_report_subject_is_escaped(tmp_path):
+    db = tmp_path / "xss.db"
+    settings = Settings(
+        _env_file=None,
+        github_token="ghp_dummy",
+        bind_address="127.0.0.1",
+        port=8765,
+        cache_path=str(db),
+    )
+    cache = CacheStore(db)
+    cache.upsert_report_events(
+        [
+            CertTrReportEvent(
+                event_key="<xss@x>",
+                report_key="case:x|cwe-1",
+                phase="received",
+                event_at="2026-11-20T10:00:00+00:00",
+                subject="<script>alert(1)</script>",
+                summary="<img src=x onerror=alert(2)>",
+            )
+        ]
+    )
+    client = TestClient(create_app(settings, cache))
+    r = client.get("/reports/case:x%7Ccwe-1")
+    assert r.status_code == 200
+    assert "<script>alert(1)</script>" not in r.text
+    assert "&lt;script&gt;" in r.text
+    assert "<img src=x" not in r.text
+    assert "&lt;img src=x onerror=alert(2)&gt;" in r.text
+
+
+def test_report_text_is_rendered_literally(tmp_path):
+    db = tmp_path / "literal.db"
+    settings = Settings(
+        _env_file=None,
+        github_token="ghp_dummy",
+        bind_address="127.0.0.1",
+        port=8765,
+        cache_path=str(db),
+    )
+    cache = CacheStore(db)
+    cache.upsert_report_events(
+        [
+            CertTrReportEvent(
+                event_key="<markup@x>",
+                report_key="case:y|cwe-2",
+                phase="received",
+                event_at="2026-11-20T10:00:00+00:00",
+                subject="</script><svg onload=alert(1)>\u202e",
+                summary="<b>bold</b> javascript:alert(1)",
+            )
+        ]
+    )
+    client = TestClient(create_app(settings, cache))
+    r = client.get("/reports/case:y%7Ccwe-2")
+    assert r.status_code == 200
+    assert "</script>" not in r.text
+    assert "<svg" not in r.text
+    assert "<b>bold</b>" not in r.text
+    assert "\u202e" not in r.text
+    assert "&lt;/script&gt;" in r.text
 
 
 def test_index_lists_advisories_and_links_rss(client):
