@@ -403,6 +403,15 @@ def create_app(
     return app
 
 
+# Proton Bridge downloads and indexes mail in the background after it starts,
+# so the first refresh after startup can miss mail that arrived while Bridge was
+# offline. When a pass returns more CERT-TR mail than the previous one, or IMAP
+# is still failing, refresh again at this short interval instead of waiting the
+# full REFRESH_INTERVAL. The pass cap bounds the extra work to startup.
+STARTUP_CATCHUP_SECONDS = 60
+STARTUP_CATCHUP_MAX_PASSES = 8
+
+
 async def background_refresh_loop(settings: Settings, cache: CacheStore) -> None:
     # Run an immediate refresh on startup (after short grace) then periodic
     # Mixed: GitHub + CERT-TR (IMAP is sync, wrap in thread)
@@ -413,13 +422,32 @@ async def background_refresh_loop(settings: Settings, cache: CacheStore) -> None
         settings.enable_cert_tr,
     )
     first = True
+    # CERT-TR observations of the previous pass, used to catch up with Bridge
+    ct_raw = 0
+    ct_errors = 0
+    prev_ct_raw: int | None = None
+    catchup_passes = 0
     while True:
-        if not first:
-            await asyncio.sleep(settings.refresh_interval)
-        else:
+        if first:
             # Small grace to let server finish startup
             await asyncio.sleep(2)
             first = False
+        elif catchup_passes < STARTUP_CATCHUP_MAX_PASSES and (
+            (prev_ct_raw is not None and ct_raw > prev_ct_raw) or ct_errors > 0
+        ):
+            catchup_passes += 1
+            logger.info(
+                "CERT-TR still settling (raw=%d prev_raw=%s errors=%d) - "
+                "next refresh in %ds",
+                ct_raw,
+                prev_ct_raw,
+                ct_errors,
+                STARTUP_CATCHUP_SECONDS,
+            )
+            await asyncio.sleep(STARTUP_CATCHUP_SECONDS)
+        else:
+            await asyncio.sleep(settings.refresh_interval)
+        prev_ct_raw = ct_raw
         token = load_token(settings)
         # If neither source is usable, skip
         if not token and not settings.enable_cert_tr:
@@ -465,6 +493,8 @@ async def background_refresh_loop(settings: Settings, cache: CacheStore) -> None
                     errors.extend(diag_ct.get("errors") or [])
                     if advs_ct:
                         all_advs.extend(advs_ct)
+                    ct_raw = int(diag_ct.get("raw_fetched") or 0)
+                    ct_errors = len(diag_ct.get("errors") or [])
                 except (OSError, ValueError, RuntimeError) as e:
                     msg = _redact(str(e))
                     logger.warning("Background CERT-TR refresh failed: %s", msg, exc_info=True)

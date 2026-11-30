@@ -320,6 +320,8 @@ MAX_ITEMS=500          # RSS truncation (cache still retains all to avoid missin
 
 Restart `app serve` to apply. The feed `Cache-Control: private, max-age=300, must-revalidate` and `<ttl>5</ttl>` update automatically. `app status` shows `Next scheduled sync`. `background_refresh_loop` `src/advisory_rss/server/app.py:346` polls both GitHub (`If-None-Match`/`ETag`) and CERT-TR (`IMAP` `BODY.PEEK`) every interval, `asyncio.to_thread` for IMAP, stale kept on error.
 
+**Startup catch-up:** Proton Bridge downloads/indexes mail in the background after it starts, so a refresh that runs a few seconds after `app serve` may not see mail that arrived while Bridge was offline. When a pass returns more CERT-TR mail than the previous one, or IMAP is still failing, the loop refreshes again after 60 s (max 8 extra passes) instead of waiting the full `REFRESH_INTERVAL`. After that it returns to the normal interval.
+
 ## 8b. Keep running after closing the terminal (`--daemon`)
 
 Normal `app serve` dies when the terminal closes (SIGHUP). If you want it to keep running in the background:
