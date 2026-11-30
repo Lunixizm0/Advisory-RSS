@@ -327,6 +327,15 @@ def summarize_report_events(events: list[CertTrReportEvent]) -> list[CertTrRepor
     for report_key, items in merged.items():
         items.sort(key=lambda e: (e.event_at, e.event_key))
         last = items[-1]
+        # A generic "still under review" reply must not undo an allocation or a
+        # publication that already happened; only stronger phases can move on.
+        phase = last.phase
+        if phase in (CERT_TR_PHASE_RECEIVED, CERT_TR_PHASE_UNDER_REVIEW):
+            seen = {event.phase for event in items}
+            if CERT_TR_PHASE_PUBLISHED in seen:
+                phase = CERT_TR_PHASE_PUBLISHED
+            elif CERT_TR_PHASE_CVE_ASSIGNED in seen:
+                phase = CERT_TR_PHASE_CVE_ASSIGNED
         cve_id = next((e.cve_id for e in reversed(items) if e.cve_id), None)
         product = next((e.product for e in reversed(items) if e.product), None)
         cwe = next((e.cwe for e in reversed(items) if e.cwe), None)
@@ -336,13 +345,13 @@ def summarize_report_events(events: list[CertTrReportEvent]) -> list[CertTrRepor
         elif product:
             title = product
         deadline = None
-        if last.phase == CERT_TR_PHASE_EVIDENCE_REQUESTED:
+        if phase == CERT_TR_PHASE_EVIDENCE_REQUESTED:
             deadline = next((e.deadline_at for e in reversed(items) if e.deadline_at), None)
         reports.append(
             CertTrReport(
                 report_key=report_key,
                 title=title,
-                phase=last.phase,
+                phase=phase,
                 product=product,
                 cwe=cwe,
                 cve_id=cve_id,

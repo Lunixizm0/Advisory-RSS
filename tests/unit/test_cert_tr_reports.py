@@ -170,6 +170,54 @@ def test_same_product_and_cwe_events_form_one_report():
     assert report.events[0].event_key == "<one@siberguvenlik.gov.tr>"
 
 
+def test_generic_reminder_does_not_downgrade_cve_assigned():
+    assigned = parse_report_event(
+        _mail(
+            "Zafiyet Bildiriminiz Hakkında (CVE-2026-115658)",
+            '“Akıllı Cihaz Yönetimi” ürününde “CWE-863” için CVE-2026-115658 kodu '
+            "tahsis edilmiştir. İlan edilecektir.",
+            when=datetime(2026, 10, 23, 8, 4, 15, tzinfo=UTC),
+            message_id="<assigned@siberguvenlik.gov.tr>",
+        )
+    )
+    reminder = parse_report_event(
+        _mail(
+            "Ynt: Zafiyet Bildiriminiz Hakkında (CVE-2026-115658)",
+            "Zafiyet bildiriminiz hakkında değerlendirme süreci devam etmektedir. "
+            "Süreç sonuçlandığında bilgilendirme yapılacaktır.",
+            when=datetime(2026, 11, 19, 7, 11, 37, tzinfo=UTC),
+            message_id="<reminder@siberguvenlik.gov.tr>",
+        )
+    )
+    assert assigned is not None and reminder is not None
+    reports = summarize_report_events([assigned, reminder])
+    assert len(reports) == 1
+    assert reports[0].phase == "cve_assigned"
+    assert reports[0].message_count == 2
+
+
+def test_generic_reminder_does_not_downgrade_published():
+    publication = parse_report_event(
+        _mail(
+            "Zafiyet Bildiriminiz Hakkında (CVE-2026-92083)",
+            '“pardus-image-writer” ürününde “CWE-862” zafiyeti ilan edilmiştir.',
+            when=datetime(2026, 11, 12, 14, 43, 15, tzinfo=UTC),
+            message_id="<pub@siberguvenlik.gov.tr>",
+        )
+    )
+    reminder = parse_report_event(
+        _mail(
+            "Ynt: Zafiyet Bildiriminiz Hakkında (CVE-2026-92083)",
+            "Değerlendirme süreci devam etmektedir.",
+            when=datetime(2026, 11, 20, 8, 0, 0, tzinfo=UTC),
+            message_id="<reminder2@siberguvenlik.gov.tr>",
+        )
+    )
+    assert publication is not None and reminder is not None
+    report = summarize_report_events([publication, reminder])[0]
+    assert report.phase == "published"
+
+
 def test_deadline_expires_with_phase_change():
     evidence = parse_report_event(
         _mail(
