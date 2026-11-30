@@ -47,7 +47,7 @@ http://127.0.0.1:PORT/health               # per-source counts, cert_tr diag
 - For GitHub source: a GitHub account that **owns/creates advisories** (you are `author`) + PAT (see §3)
 - For CERT-TR source (optional, `ENABLE_CERT_TR=true`):
   - **Proton Mail** with **Bridge** installed (paid plan required, you can patch the source though) **or** **Gmail** with IMAP enabled
-  - CERT-TR mails come from `cve@siberguvenlik.gov.tr` / `siberguvenlik.gov.tr` - only **CVE-assigned** mails are ingested (like `CVE ID Talebi`, `Zafiyet Bildiriminiz Hakkında` without CVE are skipped)
+  - CERT-TR mails come from `cve@siberguvenlik.gov.tr` / `siberguvenlik.gov.tr` - only **CVE-assigned** mails enter the RSS feed; the rest (receipts, evidence requests, rejections) are tracked separately in the **Submissions** view (`/reports`)
   - Proton: Bridge exposes localhost IMAP `127.0.0.1:1143` `STARTTLS` (self-signed)
   - Gmail: `imap.gmail.com:993` `SSL` via **App Password** (16 chars, 2FA required) **or** **OAuth 2.0** (`google-auth` + `google-auth-oauthlib`)
 
@@ -168,8 +168,8 @@ Bridge's IMAP is `127.0.0.1:1143` `STARTTLS` with self-signed cert (`CERT_NONE`)
 
 **App Password (simplest, 2FA required):**
 
-1. Gmail - Google Hesabı - Güvenlik - 2 Adımlı Doğrulama - Uygulama şifreleri - `Posta` - `Diğer` - `Advisory-RSS` - 16 haneli şifre (örn. `abcd efgh ijkl mnop`, boşluklar korunur).
-2. Gmail - Ayarlar - Yönlendirme ve POP/IMAP - IMAP'ı etkinleştir.
+1. Gmail - Google Account - Security - 2-Step Verification - App passwords - `Mail` - `Other` - `Advisory-RSS` - 16-character password (e.g. `abcd efgh ijkl mnop`, spaces are preserved).
+2. Gmail - Settings - Forwarding and POP/IMAP - Enable IMAP.
 
 ```bash
 app auth login --provider gmail --method app-password --email mail@mail.com
@@ -222,21 +222,38 @@ Open **`http://127.0.0.1:8765/`** (loopback only, no auth, cache-only reads):
 
 | Feature | Where |
 |---|---|
-| Advisory list (filter: Tümü / GitHub / CERT-TR / Onay bekleyen) | `/` |
-| Full mail (headers + body + original HTML), CVE/CWE, konuşma | `/ui/a/{ghsa_id}` |
-| **"NVD'de yayınlandı olarak işaretle"** button | detail page |
+| Advisory list (filter: All / GitHub / CERT-TR / Pending confirmation) | `/` |
+| Full mail (headers + body + original HTML), CVE/CWE, conversation | `/ui/a/{ghsa_id}` |
+| **"Mark as published on NVD"** button | detail page |
+| CERT-TR submissions: phases, deadlines, mail timeline | `/reports` |
 | RSS feed link | header (`/rss.xml`, or `/ui/feed` redirect) |
+
+### Submission tracking (`/reports`)
+
+Every CERT-TR mail becomes an event, grouped per submission (product + CWE first, then the `CVE ID Talebi-<uuid>` ticket). The newest event decides the phase shown in the UI:
+
+| Phase | Trigger |
+|---|---|
+| `received` | `CVE ID Talebi-<uuid>` receipt |
+| `under_review` | "değerlendirme süreci devam", "incelenmiştir" |
+| `evidence_requested` | "ek teknik kanıt", "N iş günü içerisinde" (deadline is computed) |
+| `duplicate_cna` | "başka bir CNA'e başvuru yapıldığı" |
+| `rejected` | "reddedilmiştir", "kanıtlar bulunmadığı", "işlem yapılmayacaktır" |
+| `cve_assigned` | CVE id + "tahsis edilmiştir" |
+| `published` | "ilan edilmiştir" / official announcement link |
+
+Events are stored in `cache/advisories.db` (`cert_tr_report_events`), are idempotent per `Message-ID`, and never change the advisory feed: a mail without a CVE still produces no RSS item. Quoted reply text is ignored when classifying, so an older CVE or evidence wording does not leak into the new event.
 
 **Publication state machine**
 
 ```
-CERT-TR mail  ->  state = cve_assigned   ("CVE ID tahsis - yayınlanmadı")
+CERT-TR mail  ->  state = cve_assigned   ("CVE ID allocated - not published")
                      RSS <link> -> http://127.0.0.1:8765/ui/a/CERT-TR-CVE-...
                      RSS category: nvd:pending , state:cve_assigned
-                     title prefix: [CERT-TR][YAYINLANMADI]
+                     title prefix: [CERT-TR][UNPUBLISHED]
 
-you confirm   ->  state = published      (onay kaydı cache/advisories.db'de kalıcı)
-                     or the official "ilan edilmiştir" mail is auto-matched by CVE
+you confirm   ->  state = published      (confirmation row persisted in cache/advisories.db)
+                     or the official "ilan edilmiştir" (published) mail is auto-matched by CVE
                      RSS <link> -> https://nvd.nist.gov/vuln/detail/CVE-...
                      web UI list title -> same NVD URL (local page only via ?manage=1)
                      RSS category: nvd:published , state:published
@@ -247,17 +264,17 @@ Confirmed CERT-TR items open the NVD record directly on every primary link (RSS
 item link and web UI list title); the local `/ui/a/...` URL is no longer used for
 them. Confirming an item redirects the browser straight to NVD, and any detail URL
 for a confirmed item redirects there too (add `?manage=1` to reach the local page
-for "Onayı geri al").
+for "Revoke confirmation").
 
 - **Automatic confirmation:** when CERT-TR sends the publication mail ("... ilan
-  edilmiştir", with the official `siberguvenlik.gov.tr/guvenlik-bildirimleri/detay/...`
+  edilmiştir" - published, with the official `siberguvenlik.gov.tr/guvenlik-bildirimleri/detay/...`
   and/or `cve.org/CVERecord?id=CVE-...` link), the matching item is confirmed
   automatically. Matching is by **CVE number** (`CERT-TR-CVE-YYYY-NNNN`), so a changed
   product name or wording in the publication mail does not create a second item.
   Disable with `CERT_TR_AUTO_CONFIRM=false` in `.env`.
 - The confirmation is stored in the `cert_tr_publications` table of `cache/advisories.db`
   and survives re-syncs and restarts (a re-sync never clears it).
-- "Onayı geri al" reverts an item back to `cve_assigned` and records a manual opt-out
+- "Revoke confirmation" reverts an item back to `cve_assigned` and records a manual opt-out
   (`cert_tr_unconfirmed`); later publication mails no longer re-confirm that item.
   The publication button overrides the opt-out again.
 - The form is CSRF protected (per-advisory HMAC token + `Origin` check); the UI has no
@@ -273,10 +290,10 @@ for "Onayı geri al").
 
 ---
 
-## 6c. Konuşma gruplama (hazırlık)
+## 6c. Conversation grouping (groundwork)
 
-A CERT-TR case can produce several mails (CVE tahsisi -> CVE içeriği -> ilan -> düzeltme).
-The groundwork for merging them into one "konuşma" is already in place:
+A CERT-TR case can produce several mails (CVE allocation -> CVE record -> publication -> correction).
+The groundwork for merging them into one "conversation" is already in place:
 
 | Piece | Where |
 |---|---|
@@ -284,14 +301,14 @@ The groundwork for merging them into one "konuşma" is already in place:
 | Conversation key `<thread-root>\|<cve-set>` | `src/advisory_rss/cert_tr/threading.py` |
 | Grouping helper `group_by_conversation()` | `src/advisory_rss/cert_tr/threading.py` |
 
-Not extracted (and therefore **not** shown anywhere): the CERT-TR "başvuru id"
-(case reference number). The mails do not carry it in a reliably parsable form -
+Not extracted (and therefore **not** shown anywhere): the CERT-TR "case reference id".
+The mails do not carry it in a reliably parsable form -
 any guess would be wrong, so the field is left empty until we see a real one.
 
-Also not done yet: the cache stores **one row per CVE** (`ghsa_id = CERT-TR-CVE-...`), so a
-follow-up mail about the same CVE currently *replaces* the previous one instead of being
-added to the conversation. Collecting them needs a message-level table (keyed by
-`Message-Id`) - a deliberate next step, since it also means storing the mail bodies.
+Submission tracking now uses a message-level table (`cert_tr_report_events`, keyed by
+`Message-Id`) - see §6b. Advisories themselves are still **one row per CVE**
+(`ghsa_id = CERT-TR-CVE-...`), so a follow-up mail about the same CVE *replaces* the
+previous advisory row; merging advisories into one UI conversation is still pending.
 
 ---
 
@@ -384,7 +401,7 @@ Background behaviour: RSS reads cache only; a background task polls **both** sou
 | `IMAP login failed` (Proton) | Bridge running? `127.0.0.1:1143` reachable? `protonmail-bridge --cli` - `info` shows correct host/port/password. Password is **Bridge password**, not account password. Check `PROTON_BRIDGE_HOST/PORT/SECURITY`. |
 | `IMAP login failed` (Gmail App Password) | 2FA enabled? App Passwords - generate new 16-char (spaces preserved). Gmail - Settings - Forwarding and POP/IMAP - IMAP enabled. Check `GMAIL_IMAP_HOST=imap.gmail.com:993 SSL`. |
 | `IMAP XOAUTH2 failed` (Gmail OAuth) | `GMAIL_OAUTH_CLIENT_ID/SECRET` correct? Refresh token expired/revoked? Re-run `app auth login --provider gmail --method oauth`. Check `cache/gmail_oauth.json` exists (`chmod 600`). Ensure Gmail API enabled in Google Cloud. Check `LOG_LEVEL=DEBUG` for `fetch_access_token` error. `https://oauth2.googleapis.com/token` must be reachable. |
-| `UnicodeEncodeError: ascii ... Yazışmaları` | Fixed in `src/advisory_rss/cert_tr/imap.py:24` via `modified UTF-7` fallback + `mail._encoding='utf-8'` + `ENABLE UTF8=ACCEPT`. Ensure `GMAIL_IMAP_FOLDERS` uses `,` as separator (not `;` + space split) and folder name exactly as in Gmail UI (case-sensitive). Try `LOG_LEVEL=DEBUG app sync --source cert-tr` to see `IMAP select folder`. |
+| `UnicodeEncodeError: ascii ... Yazışmaları` | Fixed in `src/advisory_rss/cert_tr/imap.py` by sending mailbox names as quoted RFC 3501 strings (modified UTF-7 first, raw UTF-8 fallback). Ensure `GMAIL_IMAP_FOLDERS` uses `,` as separator (not `;` + space split) and folder name exactly as in Gmail UI (case-sensitive). Try `LOG_LEVEL=DEBUG app sync --source cert-tr` to see `IMAP select folder`. |
 | `CERT-TR sync: no advisories (raw 0)` | `CERT_TR_SENDER_ALLOWLIST=siberguvenlik.gov.tr` correct? Check `IMAP search empty` - folder empty or `FROM` mismatch. Try `GMAIL_IMAP_FOLDERS=INBOX` and check Gmail for mails from `cve@siberguvenlik.gov.tr`. `CERT_TR_MAX_MAILS` maybe too low? `CERT_TR_SEARCH_DAYS` maybe filtering? |
 | `CERT-TR sync OK - 0 advisories ... parsed 0` but raw >0 | All mails without CVE are now **skipped** (CVE-only). Check `health` - `cert_tr_count` should be 2 for your `CVE-2026-92083/16245`. Old `CERT-TR-MSG-*` rows auto-deleted on next `CacheStore` init `src/advisory_rss/cache/store.py:76`. |
 | `pip-audit` failure | `pip install pip-audit && pip-audit` - fix by bumping pinned dep in `pyproject.toml`. |
@@ -423,7 +440,7 @@ flowchart TD
         CT_AUTH["OAuth XOAUTH2<br/>refresh_token → access_token<br/>or App Password / Bridge"]
         CT_B1["connect_imap() per account<br/>{email, host, port, security, auth_method}"]
         CT_B2["_ssl_context_for_host()<br/>CERT_NONE: Bridge / CERT_REQUIRED: Gmail"]
-        CT_B3["_select_folder_imap()<br/>UTF-8 + ENABLE UTF8=ACCEPT<br/>modified UTF-7 fallback — CVE Yazışmaları"]
+        CT_B3["select_folder()<br/>quoted mailbox name<br/>modified UTF-7 → UTF-8 fallback — CVE Yazışmaları"]
         CT_B4["IMAP SEARCH<br/>FROM siberguvenlik.gov.tr [SINCE ...]<br/>per folder — readonly + BODY.PEEK"]
         CT_B5["fetch BODY.PEEK[]<br/>batch 25 + reconnect"]
         CT_B6["parse_cert_tr_email()<br/>src/advisory_rss/cert_tr/parser.py:285<br/>strict CVE-only, CWE / product / NVD refs"]
@@ -490,8 +507,8 @@ Key invariants: RSS reads cache only; GH enumeration is exhaustive; IMAP never s
 - **GraphQL `SecurityAdvisory` has no `author`** - verified; cannot replace REST for this use case.
 - **Global enrichment 404 for draft/private** - expected; we treat missing as not-enriched.
 - **Withdrawn state** differs between global (`withdrawn_at`/`is_withdrawn`) and repo (`state: closed/withdrawn` + `withdrawn_at`) - normalized into single `withdrawn_at`/`state`.
-- **CERT-TR IMAP `FROM` search is substring** - `FROM "siberguvenlik.gov.tr"` is server-side substring, but final `is_cert_tr_sender()` `src/advisory_rss/cert_tr/parser.py:429` does strict domain check; non-CVE mails are now skipped entirely.
-- **CERT-TR mail != published advisory** - an allocation mail only means a CVE ID was allocated; the item is shown as `cve_assigned` and linked to the local UI until the user confirms the NVD publication (§6b) or the official "ilan edilmiştir" mail is auto-matched by CVE.
+- **CERT-TR IMAP `FROM` search is substring** - `FROM "siberguvenlik.gov.tr"` is server-side substring, but final `is_cert_tr_sender()` `src/advisory_rss/cert_tr/parser.py:429` does strict domain check; non-CVE mails stay out of the feed but are tracked as submission events (`/reports`).
+- **CERT-TR mail != published advisory** - an allocation mail only means a CVE ID was allocated; the item is shown as `cve_assigned` and linked to the local UI until the user confirms the NVD publication (§6b) or the official "ilan edilmiştir" (published) mail is auto-matched by CVE.
 - **One cache row per CVE, not per mail** - follow-up mails of the same case replace the previous row, so conversations are not collected yet (§6c).
 - **Gmail/Proton folders with non-ASCII** (e.g., `CVE Yazışmaları`) require `modified UTF-7` fallback `src/advisory_rss/cert_tr/imap.py:24`; `GMAIL_IMAP_FOLDERS` must be comma-separated (spaces preserved), not whitespace-split.
 - **Gmail OAuth `refresh_token` only on first consent** - if `run_gmail_oauth_flow` `src/advisory_rss/auth/gmail.py:210` returns no `refresh_token`, revoke access at <https://myaccount.google.com/permissions> and retry with `prompt=consent`.
