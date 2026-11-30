@@ -331,7 +331,7 @@ def auth_login(
             click.echo("Şifre girilmedi - abort.", err=True)
             sys.exit(1)
         # Validate via IMAP
-        from advisory_rss.cert_tr.imap import connect_imap
+        from advisory_rss.cert_tr.imap import connect_imap, select_folder
 
         acc = {
             "email": email,
@@ -344,7 +344,7 @@ def auth_login(
         try:
             mail = connect_imap(acc)
             try:
-                mail.select(acc["folder"], readonly=True)
+                select_folder(mail, acc["folder"], readonly=True)
                 # Try to list folders to verify
                 mail.list()
             finally:
@@ -424,7 +424,7 @@ def auth_login(
                 click.echo("App Password girilmedi", err=True)
                 sys.exit(1)
             # Validate via IMAP (Gmail SSL)
-            from advisory_rss.cert_tr.imap import connect_imap
+            from advisory_rss.cert_tr.imap import connect_imap, select_folder
 
             acc = {
                 "email": email,
@@ -437,7 +437,7 @@ def auth_login(
             try:
                 mail = connect_imap(acc)
                 try:
-                    mail.select(acc["folder"], readonly=True)
+                    select_folder(mail, acc["folder"], readonly=True)
                 finally:
                     try:
                         mail.logout()
@@ -527,7 +527,7 @@ def auth_login(
             sys.exit(1)
 
         # Validate via XOAUTH2 IMAP
-        from advisory_rss.cert_tr.imap import connect_imap
+        from advisory_rss.cert_tr.imap import connect_imap, select_folder
 
         acc = {
             "email": email,
@@ -544,7 +544,7 @@ def auth_login(
         try:
             mail = connect_imap(acc)
             try:
-                mail.select(acc["folder"], readonly=True)
+                select_folder(mail, acc["folder"], readonly=True)
             finally:
                 try:
                     mail.logout()

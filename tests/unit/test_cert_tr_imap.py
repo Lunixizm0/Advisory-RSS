@@ -237,6 +237,73 @@ def test_fetch_stops_when_connection_is_lost():
     assert mock.fetch.call_count == 1
 
 
+def test_mailbox_names_are_quoted_when_needed():
+    from advisory_rss.cert_tr.imap import _encode_modified_utf7, _quote_mailbox
+
+    # Plain atoms stay unquoted (unchanged behaviour)
+    assert _quote_mailbox("INBOX") == "INBOX"
+    assert _quote_mailbox("INBOX.CERT-TR") == "INBOX.CERT-TR"
+    # Spaces, brackets and non-ASCII must be quoted (RFC 3501 astring)
+    assert _quote_mailbox("CVE Yazışmaları") == '"CVE Yazışmaları"'
+    assert _quote_mailbox("[Gmail]/All Mail") == '"[Gmail]/All Mail"'
+    # Already-quoted config values are not double-quoted
+    assert _quote_mailbox('"CVE Yazışmaları"') == '"CVE Yazışmaları"'
+    # Embedded quotes/backslashes are escaped
+    assert _quote_mailbox('a"b') == '"a\\"b"'
+    assert _quote_mailbox("a\\b") == '"a\\\\b"'
+    # Modified UTF-7 form is ASCII but contains a space -> quoted
+    assert (
+        _quote_mailbox(_encode_modified_utf7("CVE Yazışmaları"))
+        == '"CVE Yaz&ATEBXw-malar&ATE-"'
+    )
+
+
+def _gmail_acc(folder):
+    return {
+        "email": "lunixizm0@gmail.com",
+        "password": "p",
+        "folder": folder,
+        "host": "imap.gmail.com",
+        "port": "993",
+        "security": "SSL",
+    }
+
+
+def test_gmail_turkish_folder_is_selected_with_quoted_mutf7():
+    mock = MagicMock()
+    mock.select.return_value = ("OK", [b"12"])
+    mock.search.return_value = ("OK", [b""])
+    with patch("advisory_rss.cert_tr.imap.connect_imap", return_value=mock):
+        fetch_raw_emails(_gmail_acc("CVE Yazışmaları"), ["siberguvenlik.gov.tr"], max_mails=10)
+    # Previous code sent the unquoted space-terminated atoms -> BAD parse error
+    assert mock.select.call_args[0][0] == '"CVE Yaz&ATEBXw-malar&ATE-"'
+    assert mock.select.call_args[1]["readonly"] is True
+
+
+def test_select_falls_back_to_raw_utf8_when_mutf7_is_rejected():
+    mock = MagicMock()
+    mock.select.side_effect = [
+        imaplib.IMAP4.error("EXAMINE command error: BAD [b'Could not parse command']"),
+        ("OK", [b"12"]),
+    ]
+    mock.search.return_value = ("OK", [b""])
+    with patch("advisory_rss.cert_tr.imap.connect_imap", return_value=mock):
+        fetch_raw_emails(_gmail_acc("CVE Yazışmaları"), ["siberguvenlik.gov.tr"], max_mails=10)
+    assert mock.select.call_count == 2
+    assert mock.select.call_args[0][0] == '"CVE Yazışmaları"'
+    assert mock.select.call_args[1]["readonly"] is True
+
+
+def test_select_falls_back_to_inbox_when_folder_is_missing():
+    mock = MagicMock()
+    # Both encodings answer NO (mailbox does not exist)
+    mock.select.side_effect = [("NO", [b"no such mailbox"]), ("NO", [b"no such mailbox"])]
+    with patch("advisory_rss.cert_tr.imap.connect_imap", return_value=mock):
+        assert fetch_raw_emails(_gmail_acc("Yok Klasör"), ["siberguvenlik.gov.tr"]) == []
+    assert mock.select.call_count == 2
+    assert mock.search.called is False
+
+
 def test_fetch_ignores_non_tuple_bodies():
     acc = {
         "email": "a@proton.me",

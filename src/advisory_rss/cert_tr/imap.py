@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import imaplib
 import logging
+import re
 import ssl
 from datetime import UTC, datetime, timedelta
 
@@ -173,45 +174,66 @@ def _encode_modified_utf7(s: str) -> str:
     return "".join(res)
 
 
-def _select_folder_imap(
+# Plain IMAP atoms need no quoting; anything else (spaces, brackets, non-ASCII)
+# must be sent as a quoted string (RFC 3501 astring).
+_ATOM_SAFE = re.compile(r"^[A-Za-z0-9._\-/]+$")
+
+
+def _quote_mailbox(folder: str) -> str:
+    """Return ``folder`` as a quoted IMAP mailbox name when it is not an atom.
+
+    imaplib concatenates command arguments without quoting them, so a folder
+    like ``CVE Yazışmaları`` was sent as two atoms and Gmail answered
+    ``BAD Could not parse command``.  Reserved/8-bit characters require a
+    quoted string; backslash and double quote are escaped.
+    """
+    name = (folder or "").strip()
+    if len(name) >= 2 and name.startswith('"') and name.endswith('"'):
+        # Already quoted in config - unquote so it is not double-quoted.
+        name = name[1:-1]
+    if name and _ATOM_SAFE.match(name):
+        return name
+    escaped = name.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def select_folder(
     mail: imaplib.IMAP4, folder: str, readonly: bool = True
-) -> tuple[str, list[bytes]]:
-    orig_enc = getattr(mail, "_encoding", "ascii")
-    # First try: enable UTF8 if possible
+) -> tuple[str, list[bytes | None]]:
+    """Select a mailbox read-only, with a properly quoted mailbox name.
+
+    Tries modified UTF-7 first (RFC 3501 baseline, what Proton Bridge and
+    Gmail expect for non-ASCII folders) and falls back to raw UTF-8 for
+    servers already running with UTF8=ACCEPT.
+    """
+    attempts = (
+        ("ascii", _quote_mailbox(_encode_modified_utf7(folder))),
+        ("utf-8", _quote_mailbox(folder)),
+    )
+    last: tuple[str, list[bytes | None]] | None = None
+    last_error: Exception | None = None
     try:
-        try:
-            mail.enable("UTF8=ACCEPT")
-        except (imaplib.IMAP4.error, OSError, ValueError):
-            pass
-    except (AttributeError, OSError):
-        pass
-    # Try UTF-8
-    try:
-        mail._encoding = "utf-8"  # type: ignore[attr-defined]
-        return mail.select(folder, readonly=readonly)  # type: ignore[arg-type]
-    except UnicodeEncodeError:
-        pass
-    except imaplib.IMAP4.error:
-        # Pass to fallback
-        pass
-    # Fallback: modified UTF-7 (ASCII)
-    try:
-        encoded = _encode_modified_utf7(folder)
-        mail._encoding = "ascii"  # type: ignore[attr-defined]
-        return mail.select(encoded, readonly=readonly)  # type: ignore[arg-type]
-    except (UnicodeEncodeError, imaplib.IMAP4.error):
-        # Restore original encoding and re-raise
-        try:
-            mail._encoding = orig_enc  # type: ignore[attr-defined]
-        except (AttributeError, OSError):
-            pass
-        raise
+        for encoding, mailbox in attempts:
+            try:
+                mail._encoding = encoding  # type: ignore[attr-defined]
+                typ, data = mail.select(mailbox, readonly=readonly)  # type: ignore[arg-type]
+            except (UnicodeEncodeError, imaplib.IMAP4.error, OSError) as e:
+                last_error = e
+                continue
+            if typ == "OK":
+                return typ, data
+            last = (typ, data)
     finally:
         # Restore encoding to utf-8 for subsequent commands (search/fetch use ascii criteria)
         try:
             mail._encoding = "utf-8"  # type: ignore[attr-defined]
         except (AttributeError, OSError):
             pass
+    if last is not None:
+        return last
+    if last_error is not None:
+        raise last_error
+    raise imaplib.IMAP4.error(f"could not select folder {folder!r}")
 
 
 def _build_search_criteria(allowlist: list[str], search_days: int | None) -> list[str]:
@@ -241,14 +263,14 @@ def fetch_raw_emails(
     try:
         mail = connect_imap(account)
         typ: str = ""
-        data: list[bytes] = []
+        data: list[bytes | None] = []
         try:
-            typ, data = _select_folder_imap(mail, folder, readonly=True)
+            typ, data = select_folder(mail, folder, readonly=True)
         except (imaplib.IMAP4.error, UnicodeEncodeError, ValueError) as e:
             logger.warning("IMAP select folder %r failed for %s: %s", folder, email, e)
             if folder.upper() != "INBOX":
                 try:
-                    typ2, _data2 = _select_folder_imap(mail, "INBOX", readonly=True)
+                    typ2, _data2 = select_folder(mail, "INBOX", readonly=True)
                     if typ2 == "OK":
                         logger.info("Fallback to INBOX for %s", email)
                         folder = "INBOX"
