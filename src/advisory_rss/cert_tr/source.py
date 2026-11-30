@@ -7,10 +7,11 @@ import logging
 import sqlite3
 from typing import Any
 
-from advisory_rss.cache.models import NormalizedAdvisory
+from advisory_rss.cache.models import CertTrReportEvent, NormalizedAdvisory
 from advisory_rss.cache.store import CacheStore
 from advisory_rss.cert_tr import imap as cert_imap
 from advisory_rss.cert_tr.parser import is_cert_tr_sender, parse_cert_tr_email
+from advisory_rss.cert_tr.reports import parse_report_event
 from advisory_rss.config.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,9 @@ class CertTrSource:
             "parsed": 0,
             "filtered_sender": 0,
             "auto_confirmed": [],
+            "reports": 0,
+            "events": 0,
+            "new_events": 0,
             "errors": [],
         }
         if not self.settings.enable_cert_tr:
@@ -73,6 +77,7 @@ class CertTrSource:
         search_days = self.settings.cert_tr_search_days
 
         all_advs: list[NormalizedAdvisory] = []
+        all_events: list[CertTrReportEvent] = []
         per_account_max = max_mails
         if len(accounts) > 1:
             per_account_max = max(20, max_mails // len(accounts))
@@ -107,6 +112,15 @@ class CertTrSource:
 
             for raw in raw_list:
                 try:
+                    event = parse_report_event(raw)
+                except (ValueError, TypeError, AttributeError) as e:
+                    event = None
+                    logger.debug("parse_report_event failed: %s", e)
+                if event is not None and (
+                    not allowlist or is_cert_tr_sender(event.sender, allowlist)
+                ):
+                    all_events.append(event)
+                try:
                     adv = parse_cert_tr_email(raw)
                     if not adv:
                         continue
@@ -132,12 +146,33 @@ class CertTrSource:
         deduped = list(seen.values())
         deduped.sort(key=lambda a: a.sort_key(), reverse=True)
 
+        # Group and persist the lifecycle events of every submission mail.
+        unique_events: dict[str, CertTrReportEvent] = {}
+        for event in all_events:
+            unique_events[event.event_key] = event
+        ordered_events = list(unique_events.values())
+        diag["events"] = len(ordered_events)
+        diag["reports"] = len({e.report_key for e in ordered_events})
+        if self.cache is not None and ordered_events:
+            try:
+                inserted = self.cache.upsert_report_events(ordered_events)
+            except (sqlite3.Error, OSError) as e:
+                msg = f"report event upsert failed: {e}"
+                logger.warning(msg)
+                diag["errors"].append(msg)
+                inserted = 0
+            diag["new_events"] = inserted if isinstance(inserted, int) else 0
+
         logger.info(
-            "CERT-TR fetch done accounts=%d raw=%d parsed=%d deduped=%d filtered_sender=%d errors=%d",
+            "CERT-TR fetch done accounts=%d raw=%d parsed=%d deduped=%d reports=%d "
+            "events=%d new_events=%d filtered_sender=%d errors=%d",
             diag["accounts"],
             diag["raw_fetched"],
             diag["parsed"],
             len(deduped),
+            diag["reports"],
+            diag["events"],
+            diag["new_events"],
             diag["filtered_sender"],
             len(diag["errors"]),
         )

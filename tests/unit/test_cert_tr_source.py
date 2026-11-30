@@ -1,5 +1,8 @@
 """CertTrSource: credential handling and CVE-based publication auto-confirm."""
 
+from datetime import UTC, datetime
+from email.message import EmailMessage
+from email.utils import format_datetime
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import MagicMock
@@ -115,3 +118,52 @@ def test_auto_confirm_can_be_disabled(monkeypatch):
 
     cache.auto_confirm_publication.assert_not_called()
     assert diag["auto_confirmed"] == []
+
+
+def _evidence_mail() -> bytes:
+    msg = EmailMessage()
+    msg["From"] = "Ürün Güvenliği Koordinasyon Ekibi <cve@siberguvenlik.gov.tr>"
+    msg["To"] = "a@proton.me"
+    msg["Subject"] = "Zafiyet Bildiriminiz Hakkında"
+    msg["Date"] = format_datetime(datetime(2026, 11, 25, 7, 49, 20, tzinfo=UTC))
+    msg["Message-Id"] = "<evidence@siberguvenlik.gov.tr>"
+    msg.set_content(
+        '“eta-register” ürününde “CWE-798” zafiyeti için ek teknik kanıtların '
+        "3 iş günü içerisinde iletilmesi gerekmektedir."
+    )
+    return msg.as_bytes()
+
+
+def test_non_cve_mail_is_stored_as_report_event(tmp_path, monkeypatch):
+    settings = _settings([OAUTH_ACCOUNT])
+    cache = CacheStore(tmp_path / "source.db")
+
+    monkeypatch.setattr(
+        "advisory_rss.cert_tr.source.cert_imap.fetch_raw_emails",
+        lambda account, allowlist, **kwargs: [_evidence_mail()],
+    )
+    advs, diag = CertTrSource(cast(Settings, settings), cache=cache).fetch_all()
+
+    assert advs == []
+    assert diag["events"] == 1
+    assert diag["reports"] == 1
+    assert diag["new_events"] == 1
+    events = cache.load_report_events()
+    assert events[0].phase == "evidence_requested"
+    assert events[0].deadline_at == "2026-11-30T07:49:20+00:00"
+
+
+def test_event_upsert_is_idempotent_across_syncs(tmp_path, monkeypatch):
+    settings = _settings([OAUTH_ACCOUNT])
+    cache = CacheStore(tmp_path / "source.db")
+
+    monkeypatch.setattr(
+        "advisory_rss.cert_tr.source.cert_imap.fetch_raw_emails",
+        lambda account, allowlist, **kwargs: [_evidence_mail()],
+    )
+    CertTrSource(cast(Settings, settings), cache=cache).fetch_all()
+    _, diag = CertTrSource(cast(Settings, settings), cache=cache).fetch_all()
+
+    assert diag["events"] == 1
+    assert diag["new_events"] == 0
+    assert len(cache.load_report_events()) == 1
